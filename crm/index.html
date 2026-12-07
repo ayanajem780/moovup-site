@@ -473,6 +473,15 @@ table.tt .t:hover{color:var(--brand-blue)}
 .impbox textarea{background:var(--surface)}
 .impnote{margin:0;font-size:13px;color:var(--warn);background:var(--warn-soft);border-radius:8px;padding:6px 9px;overflow-wrap:anywhere}
 .shact{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}
+.pdfs{margin-top:12px}
+.pdfs ul{list-style:none;margin:0 0 6px;padding:0;display:flex;flex-direction:column;gap:6px}
+.pdfs li{display:flex;align-items:center;gap:10px;padding:7px 10px;border:1px solid var(--line);border-radius:10px;background:var(--sunken);font-size:14px}
+.pdfs li .pdfn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:none;border:0;padding:0;color:var(--ink);font:inherit;font-weight:500;text-align:left;cursor:pointer}
+.pdfs li .pdfn:hover{text-decoration:underline}
+.pdfs li .pdfi{flex:none;font:700 10px/1 var(--body);color:#fff;background:#d4422b;border-radius:4px;padding:4px 5px;letter-spacing:.04em}
+.pdfs li .meta{flex:none;font-size:12.5px}
+.pdfs .pdfadd{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+.pdfs .pdfadd.busy{opacity:.6;pointer-events:none}
 .shoot.isdone{border-left:3px solid var(--s-done)}
 .pill.shootp{background:var(--accent-soft);color:var(--brand-blue)}
 /* ===== Tableau de bord, mise en page en cartes ===== */
@@ -943,6 +952,69 @@ async function shootUndo(id){
   if (ok) await write(() => db.collection('tasks').doc('tournage-' + id).delete());
 }
 const mins2 = v => { const [h,m] = String(v).split(':').map(Number); return h * 60 + (m || 0); };
+
+/* ---------- PDF des tournages ----------
+   Le projet est sur le plan gratuit (pas de Storage) : chaque PDF est découpé
+   en morceaux base64 dans shoots/{id}/files/{fid}/parts/{n}. La fiche du tournage
+   ne garde que la liste (nom, taille, auteur) pour rester légère. */
+const PDF_MAX = 10 * 1024 * 1024, PDF_PART = 700000;
+const pdfBusy = new Set();
+const fsize = n => n >= 1048576 ? (n / 1048576).toFixed(1).replace('.', ',') + ' Mo' : Math.max(1, Math.round(n / 1024)) + ' Ko';
+function pdfBlock(s){
+  const list = arr(s.pdfs), busy = pdfBusy.has(s.id);
+  return `<div class="pdfs"><h4>Documents PDF ${list.length ? `(${list.length})` : ''}</h4>
+    ${list.length ? `<ul>${list.map(f => `<li><span class="pdfi">PDF</span><button type="button" class="pdfn" data-act="openPdf" data-id="${esc(s.id)}" data-f="${esc(f.id)}" title="Ouvrir ${esc(f.name)}">${esc(f.name)}</button><span class="meta">${esc(fsize(f.size || 0))}${f.by ? ' · ' + esc(f.by) : ''}</span><button type="button" class="lnkb" data-act="rmPdf" data-id="${esc(s.id)}" data-f="${esc(f.id)}"${dis()}>Retirer</button></li>`).join('')}</ul>` : ''}
+    <label class="btn small pdfadd${busy ? ' busy' : ''}"><input type="file" accept="application/pdf,.pdf" data-chg="pdf" data-id="${esc(s.id)}" hidden${dis()}>${busy ? 'Envoi du PDF…' : '+ Ajouter un PDF'}</label></div>`;
+}
+async function addPdf(sid, file){
+  if (!file || !canWrite || !db) return;
+  if (!/pdf$/i.test(file.type) && !/\.pdf$/i.test(file.name)) { note("Choisissez un fichier PDF."); return; }
+  if (file.size > PDF_MAX) { note("Ce PDF dépasse 10 Mo. Compressez-le (par exemple avec ilovepdf.com) puis réessayez."); return; }
+  pdfBusy.add(sid); render();
+  try {
+    const data = await new Promise((ok, ko) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = ko; r.readAsDataURL(file); });
+    const ref = db.collection('shoots').doc(sid).collection('files').doc(), n = Math.ceil(data.length / PDF_PART) || 1;
+    const info = {id: ref.id, name: file.name.slice(0, 140), size: file.size, at: Date.now(), by: whoAmI()};
+    let ok = true;
+    for (let i = 0; i < n && ok; i += 4) {
+      const batch = db.batch();
+      for (let j = i; j < Math.min(n, i + 4); j++) batch.set(ref.collection('parts').doc(String(j)), {d: data.slice(j * PDF_PART, (j + 1) * PDF_PART)});
+      ok = await write(() => batch.commit());
+    }
+    if (ok) ok = await write(() => ref.set(Object.assign({parts: n}, info)));
+    if (ok) await write(() => db.collection('shoots').doc(sid).update({pdfs: firebase.firestore.FieldValue.arrayUnion(info), updatedAt: Date.now(), updatedBy: whoAmI()}));
+    else await delPdfFiles(sid, ref.id, n);
+  } catch (e) { note("Le PDF n'a pas pu être lu. Essayez un autre fichier."); }
+  pdfBusy.delete(sid); render();
+}
+async function delPdfFiles(sid, fid, n){
+  const ref = db.collection('shoots').doc(sid).collection('files').doc(fid);
+  if (n == null) { try { const d = await ref.get(); n = (d.exists && d.data().parts) || 0; } catch (e) { n = 0; } }
+  const batch = db.batch();
+  for (let i = 0; i < n; i++) batch.delete(ref.collection('parts').doc(String(i)));
+  batch.delete(ref);
+  return write(() => batch.commit());
+}
+async function rmPdf(sid, fid){
+  const s = state.shoots.find(x => x.id === sid); if (!s || !canWrite) return;
+  const keep = arr(s.pdfs).filter(f => f.id !== fid);
+  if (await write(() => db.collection('shoots').doc(sid).update({pdfs: keep, updatedAt: Date.now(), updatedBy: whoAmI()}))) await delPdfFiles(sid, fid);
+}
+async function openPdf(sid, fid){
+  const s = state.shoots.find(x => x.id === sid), f = s && arr(s.pdfs).find(x => x.id === fid); if (!f) return;
+  const win = window.open('', '_blank');
+  if (win) win.document.write('<p style="font:16px system-ui;padding:24px">Ouverture du PDF…</p>');
+  try {
+    const snap = await db.collection('shoots').doc(sid).collection('files').doc(fid).collection('parts').get();
+    const b64 = snap.docs.sort((a,b) => +a.id - +b.id).map(d => d.data().d || '').join('');
+    const bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], {type: 'application/pdf'}));
+    if (win) win.location.href = url;
+    else { const a = document.createElement('a'); a.href = url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove(); }
+    setTimeout(() => URL.revokeObjectURL(url), 120000);
+  } catch (e) { if (win) win.close(); note("Le PDF n'a pas pu être ouvert. Vérifiez la connexion puis réessayez."); }
+}
 function shootCard(s){
   const cf = s.done ? [] : conflicts(s);
   const alert = cf.map(({o, shared}) => `<div class="alert">Même créneau que « ${esc(o.title || 'un autre tournage')} »${shared.length ? ' : ' + esc(shared.map(mname).join(', ')) + (shared.length > 1 ? ' sont prévus' : ' est prévu(e)') + ' sur les deux' : ''}.</div>`).join('');
@@ -969,6 +1041,7 @@ function shootCard(s){
         </div>
       </div>
       ${s.note ? `<p class="meta" style="margin:10px 0 0">${esc(s.note)}</p>` : ''}
+      ${pdfBlock(s)}
       <div class="shact">${s.done ? `<span class="pill ok">✓ Tournage fait le ${esc(new Date(s.doneAt || Date.now()).toLocaleDateString('fr-FR', {day:'numeric', month:'short'}))}${s.doneBy ? ' · ' + esc(s.doneBy) : ''}</span><span class="meta">ajouté aux tâches terminées</span><button type="button" class="btn small" data-act="shootUndo" data-id="${esc(s.id)}"${dis()}>Annuler</button>`
         : `<button type="button" class="btn small primary" data-act="shootDone" data-id="${esc(s.id)}"${dis()}>✓ Marquer comme fait</button>`}<button type="button" class="btn small" data-act="editShoot" data-id="${esc(s.id)}"${dis()}>Modifier</button></div>
     </div>
@@ -1974,7 +2047,8 @@ async function saveDraft(){
       gear: d.gear.filter(x => x.text).map(x => ({text:x.text, who:x.who || '', ok: !!x.ok})), notified: d.notified || {}, note:d.note, createdAt: d.createdAt || Date.now(), updatedAt: Date.now(), updatedBy: whoAmI()};
   }
   const ref = d.id ? db.collection(col).doc(d.id) : db.collection(col).doc();
-  if (await write(() => ref.set(data))) $('#dlg').close();
+  // Tournage : fusion pour garder les PDF joints et l'état « fait » quand on modifie la fiche.
+  if (await write(() => col === 'shoots' ? ref.set(data, {merge: true}) : ref.set(data))) $('#dlg').close();
   else drawDialog("L'enregistrement n'a pas abouti. Réessayez.");
 }
 
@@ -2015,6 +2089,8 @@ document.addEventListener('click', async e => {
   else if (a === 'notify') { const sh = state.shoots.find(x => x.id === id), k = b.dataset.k; if (sh && canWrite) await write(() => db.collection('shoots').doc(id).update({['notified.' + k]: {at: Date.now(), ok: !!((sh.notified || {})[k] || {}).ok}})); }
   else if (a === 'notif') askNotif();
   else if (a === 'claim' && me) await write(() => db.collection('members').doc(id).update({email: String(me.email || '').toLowerCase()}));
+  else if (a === 'openPdf') openPdf(id, b.dataset.f);
+  else if (a === 'rmPdf') { if (b.dataset.sure) { b.disabled = true; await rmPdf(id, b.dataset.f); } else { b.dataset.sure = '1'; b.textContent = 'Confirmer le retrait'; } }
   else if (a === 'rmPhoto') await write(() => db.collection('members').doc(id).update({photo: firebase.firestore.FieldValue.delete()}));
   else if (a === 'met') { ui.met = b.dataset.v; keepFilters(); render(); }
   else if (a === 'cmp') { ui.cmp = ui.cmp === false; keepFilters(); render(); }
@@ -2059,7 +2135,8 @@ document.addEventListener('click', async e => {
   else if (a === 'del') {
     if (!draft.confirmDel) { syncDraft(); draft.confirmDel = true; drawDialog(); return; }
     const col = draft.type === 'meet' ? 'meetings' : draft.type === 'task' ? 'tasks' : 'shoots', did = draft.id;
-    if (await write(() => db.collection(col).doc(did).delete())) $('#dlg').close();
+    const pdfs = col === 'shoots' ? arr((state.shoots.find(x => x.id === did) || {}).pdfs) : [];
+    if (await write(() => db.collection(col).doc(did).delete())) { $('#dlg').close(); for (const f of pdfs) await delPdfFiles(did, f.id); }
   }
   else if (a === 'delMember') {
     if (b.dataset.sure) await write(() => db.collection('members').doc(id).delete());
@@ -2089,6 +2166,7 @@ document.addEventListener('change', async e => {
   else if (SPF[c]) await write(() => db.collection('spaces').doc(id).set({[SPF[c]]: el.value.trim()}, {merge: true}));
   else if (c === 'mName') { const v = el.value.trim(); if (v) await write(() => db.collection('members').doc(id).update({name: v})); else render(); }
   else if (c === 'mPhoto') { await setPhoto(id, el.files && el.files[0]); el.value = ''; }
+  else if (c === 'pdf') { const f = el.files && el.files[0]; el.value = ''; await addPdf(id, f); }
   else if (c === 'mStart') await write(() => db.collection('members').doc(id).update({start: el.value}));
   else if (c === 'per') { ui.per = +el.value; keepFilters(); render(); }
   else if (c === 'accRole') await write(() => db.collection('access').doc(id).update({role: el.value}), 'access');
